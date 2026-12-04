@@ -1,7 +1,7 @@
 import argparse
 import hashlib
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -33,7 +33,7 @@ def connection_handler(path:Path) -> sqlite3.Connection:
     return conn
 
 @contextmanager
-def database_connection(path:Path) -> Iterator[sqlite3.Connection]:
+def database_connection(path:Path) -> Generator[sqlite3.Connection]:
     conn = connection_handler(path)
     try:
         with conn:
@@ -41,7 +41,7 @@ def database_connection(path:Path) -> Iterator[sqlite3.Connection]:
     finally:
         conn.close()
 
-def path_handler(input:list[Path] | Path) -> list[Path]:
+def path_handler(input:list[Path] | Path) -> Iterator[Path] | list[Path]:
     if isinstance(input, list):
         return input
     else:
@@ -87,7 +87,7 @@ def initialize_tables(path:Path) -> None:
         print("Tables initialized")
 
 
-def enter_singletons(inputs:list[Path]) -> None:
+def enter_singletons(inputs:list[Path] | Iterator[Path]) -> None:
     """
     Fills the database tables with no-dependency files, does not affect the edge table.
     Table is protected from duplicate file entries using hash collisions.
