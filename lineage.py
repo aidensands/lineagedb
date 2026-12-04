@@ -5,25 +5,61 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+class HashCollisionError(Exception):
+    """Raised when two checksums are the same"""
+
+
 DB_PATH = Path('lineage_test.db')
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
-  id        TEXT PRIMARY KEY,
-  checksum  TEXT NOT NULL UNIQUE,
-  path      TEXT NOT NULL,
-  size      INTEGER,
-  file_type TEXT
+  checksum  TEXT NOT NULL PRIMARY KEY CHECK (length(checksum) = 64),
+  size      INTEGER NOT NULL CHECK (size >= 0)   -- BIGINT in Postgres
+);
+
+CREATE TABLE IF NOT EXISTS locations (
+  path      TEXT NOT NULL PRIMARY KEY,
+  checksum  TEXT NOT NULL REFERENCES files(checksum) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS edges (
-  src_id    TEXT NOT NULL REFERENCES files(id),
-  dst_id    TEXT NOT NULL REFERENCES files(id),
-  process   TEXT NOT NULL,
-  PRIMARY KEY (src_id, dst_id)
-) WITHOUT ROWID;
+  src_checksum  TEXT NOT NULL REFERENCES files(checksum) ON DELETE RESTRICT,
+  dst_checksum  TEXT NOT NULL REFERENCES files(checksum) ON DELETE CASCADE,
+  process       TEXT NOT NULL CHECK (process <> ''),
+  PRIMARY KEY (src_checksum, dst_checksum),
+  CHECK (src_checksum <> dst_checksum)
+) WITHOUT ROWID;                                 -- remove for Postgres
 
-CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_id);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_checksum);
+CREATE INDEX IF NOT EXISTS idx_locations_checksum ON locations(checksum);
+"""
+
+LINEAGE_QUERY = """
+WITH RECURSIVE
+lineage(src_checksum, dst_checksum, process) AS (
+    SELECT src_checksum, dst_checksum, process
+    FROM edges
+    WHERE dst_checksum = ?
+
+    UNION
+
+    SELECT e.src_checksum, e.dst_checksum, e.process
+    FROM edges AS e
+    JOIN lineage AS l ON e.dst_checksum = l.src_checksum
+),
+paths(checksum, path) AS (
+    SELECT checksum, MIN(path)
+    FROM locations
+    GROUP BY checksum
+)
+SELECT
+    COALESCE(src.path, l.src_checksum) AS src_name,
+    l.process,
+    COALESCE(dst.path, l.dst_checksum) AS dst_name
+FROM lineage AS l
+LEFT JOIN paths AS src ON src.checksum = l.src_checksum
+LEFT JOIN paths AS dst ON dst.checksum = l.dst_checksum
+ORDER BY src_name, dst_name, l.process
 """
 
 def connection_handler(path:Path) -> sqlite3.Connection:
@@ -56,9 +92,10 @@ def validate_inputs(conn:sqlite3.Connection, inputs:list[Path]) -> None | FileNo
     missing = []
     
     for i in inputs:
+        checksum = checksum_handler(i)
         row = conn.execute(
-            "SELECT 1 FROM files WHERE id = ? AND path = ?",
-            (i.name, str(i.resolve()))
+            "SELECT 1 FROM files WHERE checksum = ?",
+            (checksum,)
         ).fetchone()
         if row is None:
             missing.append(i)
@@ -87,26 +124,31 @@ def initialize_tables(path:Path) -> None:
         print("Tables initialized")
 
 
-def enter_singletons(inputs:list[Path] | Iterator[Path]) -> None:
+def enter_singletons(inputs:list[Path] | Iterator[Path]) -> None | FileNotFoundError | sqlite3.Error:
     """
     Fills the database tables with no-dependency files, does not affect the edge table.
     Table is protected from duplicate file entries using hash collisions.
     """
+
+    inputs = list(inputs)
+
+    for f in inputs:
+        if not f.exists():
+            raise FileNotFoundError(f"A dependency free file does not exist at the given path {f}")
+
     with database_connection(DB_PATH) as conn:
         for i, f in enumerate(inputs):
-            if f.exists():
-                try:
-                    checksum = checksum_handler(f)
-                    conn.execute(
-                        "INSERT INTO files (id, checksum, path, size, file_type) VALUES (?, ?, ?, ?, ?)",
-                        (f.name, checksum, str(f.resolve()), f.stat().st_size, f.suffix)
-                    )
-                    print(f"Added {i + 1} file(s) to the database")
-                except sqlite3.IntegrityError:
-                    print(f"SHA-256 hash already exists for file {f}, skipping this file")
-            else:
-                raise FileNotFoundError(f"Missing file in input manifest at {f}")
-            
+            checksum = checksum_handler(f)
+            conn.execute(
+                "INSERT INTO files (checksum, size) VALUES (?, ?)",
+                (checksum, f.stat().st_size)
+            )
+            conn.execute(
+                "INSERT INTO locations (path, checksum) VALUES (?, ?)",
+                (str(f.resolve()), checksum)
+            )
+            print(f"Added {i + 1} file(s) to the database")
+
 def log_process(inputs:list[Path], outputs:list[Path], process:str) -> None:
     """
     Adds a process to the database, inputs are expected to already exist
@@ -117,85 +159,70 @@ def log_process(inputs:list[Path], outputs:list[Path], process:str) -> None:
         validate_inputs(conn, inputs)
         
         for o in outputs:
-            try:
-                checksum = checksum_handler(o)
-                conn.execute(
-                    "INSERT INTO files (id, checksum, path, size, file_type) VALUES (?, ?, ?, ?, ?)",
-                    (o.name, checksum, str(o.resolve()), o.stat().st_size, o.suffix)
-                )
-            except sqlite3.IntegrityError:
-                print(f"SHA-256 hash already exists for file {o}, skipping this file")
+            checksum = checksum_handler(o)
+            conn.execute(
+                "INSERT INTO files (checksum, size) VALUES (?, ?)",
+                (checksum, o.stat().st_size)
+            )
+            conn.execute(
+                "INSERT INTO locations (checksum, path) VALUES (?, ?)",
+                (checksum, str(o.resolve()))
+            )
 
         for o in outputs:
             for i in inputs:
+
+                o_checksum = checksum_handler(o)
+                i_checksum = checksum_handler(i)
+
+                if i_checksum == o_checksum:
+                    raise HashCollisionError("An duplicate files detected in outputs and inputs")
+
                 conn.execute(
-                    "INSERT INTO edges (src_id, dst_id, process) VALUES (?, ?, ?)",
-                    (i.name, o.name, process)
+                    "INSERT INTO edges (src_checksum, dst_checksum, process) VALUES (?, ?, ?)",
+                    (i_checksum, o_checksum, process)
                 )
+
     print("Committed changes to DB")
 
 def delete_node(path:Path):
     with database_connection(DB_PATH) as conn:
+
+        checksum = checksum_handler(path)
+
         row = conn.execute(
-            "SELECT id FROM files WHERE path = ?",
-            (str(path.resolve()),),
+            "SELECT checksum FROM files WHERE path = ?",
+            (checksum,),
         ).fetchone()
 
         if row is None:
             raise ValueError(f"Requested node for deletion does not exist in the file table: {path}")
         
+
         node_id = row[0]
         conn.execute(
-            "DELETE FROM edges WHERE src_id = ? OR dst_id = ?",
-            (node_id, node_id)
+            "DELETE FROM edges WHERE src_checksum = ? OR dst_checksum = ?",
+            (checksum, checksum)
         )
         conn.execute(
-            "DELETE FROM files WHERE id = ?",
-            (node_id,)
+            "DELETE FROM files WHERE checksum = ?",
+            (checksum,)
         )
     print(f"Deletion committed to table for node: {node_id}")
 
-def print_lineage(target:Path) -> None:
+def print_lineage(target: Path) -> None:
+    resolved = str(target.resolve())
     with database_connection(DB_PATH) as conn:
-        rows = conn.execute(
-            "SELECT id, path FROM files WHERE path = ?",
-            (str(target.resolve()),),
-        ).fetchall()
-        if not rows:
-            rows = conn.execute(
-                "SELECT id, path FROM files WHERE id = ?",
-                (target.name,),
-            ).fetchall()
-
-        if not rows:
+        row = conn.execute(
+            "SELECT checksum FROM locations WHERE path = ?",
+            (resolved,),
+        ).fetchone()
+        if row is None:
             raise ValueError(f"File is not registered in the database: {target}")
-        if len(rows) > 1:
-            raise ValueError(f"File path is ambiguous in the database: {target}")
 
-        target_id, target_path = rows[0]
-        lineage = conn.execute(
-            """
-            WITH RECURSIVE lineage(src_id, dst_id, process) AS (
-                SELECT src_id, dst_id, process
-                FROM edges
-                WHERE dst_id = ?
+        lineage = conn.execute(LINEAGE_QUERY, (row[0],)).fetchall()
 
-                UNION
-
-                SELECT e.src_id, e.dst_id, e.process
-                FROM edges AS e
-                JOIN lineage AS l ON e.dst_id = l.src_id
-            )
-            SELECT src.path, lineage.process, dst.path
-            FROM lineage
-            JOIN files AS src ON src.id = lineage.src_id
-            JOIN files AS dst ON dst.id = lineage.dst_id
-            ORDER BY src.path, dst.path, lineage.process
-            """,
-            (target_id,),
-        ).fetchall()
-
-    print(f"Lineage for {target_path}:")
+    print(f"Lineage for {resolved}:")
     if not lineage:
         print("  No upstream lineage recorded.")
         return
@@ -258,7 +285,7 @@ def main() -> None:
 
     # Main Functionality for handling process inputs
     log = subparser.add_parser("log", help="Log entires in the table")
-    log.add_argument("--process", type=str, help="Tool used to complete this step")
+    log.add_argument("--process", type=str, help="Tool used to complete this step", required=True)
     inputs = log.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--inputs", nargs="+", type=Path, help="Space separated list of file paths")
     inputs.add_argument("--input_manifest", type=Path, help="Manifest file of input paths")
